@@ -1,0 +1,29 @@
+{
+  "SQL": {
+    "N": 20,
+    "Correctas": 17,
+    "Alucinaciones": 3,
+    "Abstenciones_Fallo": 0,
+    "EX": 85.0,
+    "TA": 15.0,
+    "TCE": 85.0
+  },
+  "RAG": {
+    "N": 20,
+    "Correctas": 12,
+    "Alucinaciones": 3,
+    "Abstenciones_Fallo": 5,
+    "EX": 60.0,
+    "TA": 15.0,
+    "TCE": 60.0
+  },
+  "GLOBAL": {
+    "N": 40,
+    "Correctas": 29,
+    "Alucinaciones": 6,
+    "Abstenciones_Fallo": 5,
+    "EX": 72.5,
+    "TA": 15.0,
+    "TCE": 72.5
+  }
+}

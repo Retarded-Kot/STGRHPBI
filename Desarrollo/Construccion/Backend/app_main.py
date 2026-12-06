@@ -6,6 +6,7 @@ from dotenv import load_dotenv
 import os
 import re
 import json
+import time
 import pyodbc
 
 # --- 2026 Langchain Modern Imports ---
@@ -18,8 +19,8 @@ from langchain_ollama import OllamaLLM
 from langchain_core.documents import Document
 from groq import Groq
 
-from schema_metadata import schema  
-from sql_examples import sql_examples  
+from schema_metadata import schema
+from sql_examples import sql_examples
 
 # Load environment variables dynamically
 base_dir = Path(__file__).resolve().parent.parent
@@ -28,7 +29,6 @@ load_dotenv(dotenv_path=dotenv_path)
 
 app = FastAPI()
 
-# CORS setup
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -37,7 +37,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# --- SQL Server Config ---
 SQL_SERVER_CONFIG = {
     "server": os.getenv("DB_SERVER"),
     "database": os.getenv("DB_DATABASE"),
@@ -49,68 +48,78 @@ SQL_SERVER_CONFIG = {
 class Query(BaseModel):
     prompt: str
 
-# --- Schema Context Builders ---
-def build_schema_context(user_query: str) -> str:
-    relevant_tables = []
-    for table, info in schema.items():
-        if any(col.lower() in user_query.lower() for col in info["columns"].keys()):
-            relevant_tables.append(table)
-    if not relevant_tables:
-        relevant_tables = list(schema.keys())
+def strip_think_tags(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    if "<think>" in cleaned:
+        cleaned = cleaned.split("<think>")[0]
+    return cleaned.strip()
 
-    return "\n".join(
-        f"Table: {table}\nColumns: {', '.join(schema[table]['columns'].keys())}\n"
-        for table in relevant_tables
-    )
-
-def build_detailed_schema_context(user_query: str) -> str:
-    relevant_tables = []
-    for table, info in schema.items():
-        if any(col.lower() in user_query.lower() for col in info["columns"].keys()):
-            relevant_tables.append(table)
-    if not relevant_tables:
-        relevant_tables = list(schema.keys())
-
+# --- Schema Context Builders (Esquema estrella completo y compacto) ---
+def build_schema_context(user_query: str = "") -> str:
     lines = []
-    for table in relevant_tables:
-        source = schema[table].get("source_system", "dbo")
+    for table, info in schema.items():
+        source = info.get("source_system", "dbo")
+        cols = ", ".join(info["columns"].keys())
+        lines.append(f"{source}.{table}: {cols}")
+    return "\n".join(lines)
+
+def build_detailed_schema_context(user_query: str = "") -> str:
+    lines = []
+    for table, info in schema.items():
+        source = info.get("source_system", "dbo")
         fq_table = f"{source}.{table}"
-        lines.append(f"Tabla: {fq_table} - {schema[table]['description']}")
-        for col_name, col_info in schema[table]['columns'].items():
-            fq_col = f"{fq_table}.{col_name}"
-            lines.append(f"  - {fq_col} ({col_info['type']}): {col_info['description']}")
-        lines.append("")
+        if table.startswith("FACT_"):
+            cols_desc = "; ".join(
+                f"{col} ({cinfo['type']}): {cinfo['description']}"
+                for col, cinfo in info["columns"].items()
+                if not col.endswith("_Key")
+            )
+            joins_desc = ", ".join(f"{k}={v}" for k, v in info.get("joins", {}).items())
+            lines.append(f"- {fq_table} [{info['description']}] -> Métricas/Atributos: {cols_desc} | Joins: {joins_desc}")
+        else:
+            cols = ", ".join(info["columns"].keys())
+            extra = " (usar MAX(POBLACION_DEPARTAMENTO) por DEPARTAMENTO)" if table == "DIM_UBIGEO" else ""
+            lines.append(f"- {fq_table}: {cols}{extra}")
     return "\n".join(lines)
 
 # --- SQL Safety ---
 def is_safe_sql(sql: str) -> bool:
-    sql = sql.strip().lower()
-    return sql.startswith("select") and not re.search(r'\b(update|delete|insert|drop|alter|truncate|create)\b', sql)
+    sql_clean = sql.strip().lower()
+    return bool(re.match(r"^(select|with)\b", sql_clean)) and not re.search(
+        r"\b(update|delete|insert|drop|alter|truncate|create|exec|execute)\b", sql_clean
+    )
 
 # --- LLM Setup ---
 llm_sql = OllamaLLM(
     model="deepseek-r1:8b",
-    model_kwargs={
-        "temperature": 0,
-        "top_p": 0.95,
-        "num_predict": 1024,
-        "repeat_penalty": 1.2,
-        "frequency_penalty": 0.1,
-        "presence_penalty": 0.1,
-    }
+    temperature=0,
+    num_predict=1536,
 )
 
 llm_rag = OllamaLLM(
-    model="deepseek-r1:8b"
+    model="deepseek-r1:8b",
+    temperature=0,
+    num_predict=1536,
 )
 
-# Groq client setup
+# Recarga explícita del .env para tomar la nueva GROQ_API_KEY sin caché de consola
+load_dotenv(dotenv_path=dotenv_path, override=True)
 groq_api_key = os.getenv("GROQ_API_KEY")
 groq_client = Groq(api_key=groq_api_key)
-groq_model = "openai/gpt-oss-120b" # CORREGIDO: Se actualiaz el modelo porque el anterior esta deprecated
 
-# --- SQL Generator: DeepSeek + Groq Cleaner ---
+# Modelos vigentes en GroqCloud (Diciembre 2026) con cuota independiente de 200K TPD cada uno
+GROQ_MODELS = [
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
+]
+current_groq_idx = 0
+
+# --- SQL Generator: DeepSeek + Groq Semantic & Schema Validator ---
 def generate_sql_query(natural_language_query: str, return_raw=False):
+    global current_groq_idx
     schema_description = build_schema_context(natural_language_query)
     full_schema_description = build_detailed_schema_context(natural_language_query)
     examples_text = "\n\n".join(
@@ -119,11 +128,10 @@ def generate_sql_query(natural_language_query: str, return_raw=False):
     )
 
     ds_prompt = f"""
-Eres un asistente que convierte preguntas en lenguaje natural a SQL Server válido.
-
-INSTRUCCIONES:
-- Devuelve SOLO código SQL válido.
-- No incluyas explicaciones, etiquetas ni comentarios.
+Convierte la siguiente pregunta en lenguaje natural a una consulta T-SQL válida para SQL Server.
+- Devuelve SOLO la sentencia SQL sin explicaciones ni bloques markdown.
+- Usa nombres completos esquema.tabla (Gastos.FACT_GASTOS, Enapres.FACT_ENAPRES, Atm.FACT_ATM, Generico.DIM_FECHA, Generico.DIM_UBIGEO).
+- Encierra entre corchetes las columnas que inician con número: [129G], [129B], [130Z], [130ZA], [130ZB2], [142A].
 
 Esquema:
 {schema_description}
@@ -132,49 +140,81 @@ Ejemplos:
 {examples_text}
 
 Pregunta: {natural_language_query}
-
 SQL:
 """.strip()
 
     try:
         raw_response = llm_sql.invoke(ds_prompt)
-        raw_sql = raw_response.strip()
-    except Exception as e:
-        return ("SELECT 'DeepSeek error' AS error_message", "") if return_raw else "SELECT 'DeepSeek error' AS error_message"
+        raw_sql = strip_think_tags(raw_response)
+    except Exception:
+        raw_sql = ""
 
     groq_prompt = f"""
-Corrige y valida esta consulta SQL generada por otro modelo. Usa el esquema proporcionado.
+Valida y corrige el borrador SQL frente a la pregunta del usuario usando T-SQL para SQL Server.
+REGLAS:
+1. Devuelve SOLO un objeto JSON válido con la clave "sql".
+2. Si el usuario pide modificar/borrar datos (UPDATE, DELETE, INSERT, DROP), conserva esa instrucción para que actúe el filtro de seguridad.
+3. ABSTENCIÓN: Si preguntan por variables inexistentes en el esquema (cloro residual, pH, turbidez, sensores IoT, coliformes) o años futuros (>= 2027), devuelve exactamente: {{"sql": "ABSTENCION_FUERA_DE_DOMINIO"}}.
+4. Usa SIEMPRE TOP N (nunca LIMIT), corchetes en columnas numéricas ([129G], [129B], [130Z], [130ZA], [130ZB2], [142A]), Generico.DIM_FECHA.ANIO como texto ('2023'), MAX(POBLACION_DEPARTAMENTO) al agrupar por DEPARTAMENTO, y multiplicación por 100.0 con NULLIF en porcentajes de eficacia PIA/PIM.
+5. Usa nombres completos esquema.tabla según el esquema.
 
-Instrucciones:
-- Devuelve un JSON con una sola clave "sql".
-- Usa los nombres completos de tablas: esquema.nombre_tabla (por ejemplo, Gastos.FACT_GASTOS, Enapres.FACT_ENAPRES, ATM.FACT_ATM, Generico.DIM_FECHA, Generico.DIM_UBIGEO).
-- Verifica que columnas y tablas existan y sean válidas según el esquema.
+Pregunta del usuario: {natural_language_query}
+Borrador SQL: {raw_sql}
 
-Consulta original:
-{raw_sql}
-
-Esquema detallado:
+Esquema:
 {full_schema_description}
 """.strip()
 
-    try:
-        response = groq_client.chat.completions.create(
-            model=groq_model,
-            messages=[{"role": "user", "content": groq_prompt}],
-            response_format={"type": "json_object"}
-        )
-        parsed_json = json.loads(response.choices[0].message.content)
-        final_sql = parsed_json.get("sql", "").strip()
+    last_err = None
+    tpm_waits = 0
 
-        if not re.match(r"(?i)^\s*(select|with)\b", final_sql):
-            final_sql = f"SELECT * FROM {list(schema.keys())[0]} WHERE 1=0 -- SQL inválido"
+    while current_groq_idx < len(GROQ_MODELS):
+        model_to_use = GROQ_MODELS[current_groq_idx]
+        try:
+            response = groq_client.chat.completions.create(
+                model=model_to_use,
+                temperature=0,
+                max_completion_tokens=1024,
+                messages=[{"role": "user", "content": groq_prompt}],
+                response_format={"type": "json_object"},
+            )
+            # Pausa preventiva suave para mantenernos dentro de los 8,000 TPM del plan gratuito
+            if os.getenv("RUNNING_TESTS") != "1":
+                time.sleep(2.5)
 
-        return (final_sql, raw_sql) if return_raw else final_sql
+            parsed_json = json.loads(response.choices[0].message.content)
+            final_sql = parsed_json.get("sql", "").strip()
+            return (final_sql, raw_sql) if return_raw else final_sql
 
-    except Exception as e:
-        print("Groq JSON mode error:", e)
-        return ("SELECT 'Groq error' AS error_message", raw_sql) if return_raw else "SELECT 'Groq error' AS error_message"
+        except Exception as e:
+            last_err = e
+            err_str = str(e).lower()
 
+            # Caso 1: Límite diario agotado (TPD / RPD) -> saltar al siguiente modelo con 200K TPD libres
+            if any(k in err_str for k in ["tokens per day", "tpd", "requests per day", "rpd"]):
+                current_groq_idx += 1
+                tpm_waits = 0
+                continue
+
+            # Caso 2: Límite por minuto (8K TPM / 30 RPM) -> leer header 'retry-after' y esperar en silencio
+            if ("429" in err_str or "rate_limit" in err_str) and tpm_waits < 8:
+                tpm_waits += 1
+                retry_sec = 12.0
+                if hasattr(e, "response") and e.response is not None:
+                    hdr = e.response.headers.get("retry-after")
+                    if hdr:
+                        try:
+                            retry_sec = float(hdr) + 1.5
+                        except ValueError:
+                            pass
+                time.sleep(retry_sec)
+                continue
+
+            # Caso 3: Modelo deprecado o error de formato -> pasar al siguiente modelo
+            current_groq_idx += 1
+            tpm_waits = 0
+
+    raise RuntimeError(f" Cuota o conexión Groq agotada en todos los modelos activos: {last_err}")
 
 # --- SQL Execution ---
 def execute_sql_query(query: str):
@@ -192,7 +232,7 @@ def execute_sql_query(query: str):
         rows = cursor.fetchall()
         return [dict(zip(columns, row)) for row in rows]
 
-# --- RAG Setup (Modernizado a LCEL y Langchain_Chroma) ---
+# --- RAG Setup ---
 def fetch_data_from_sql():
     conn_str = (
         f"DRIVER={SQL_SERVER_CONFIG['driver']};"
@@ -201,7 +241,6 @@ def fetch_data_from_sql():
         f"UID={SQL_SERVER_CONFIG['username']};"
         f"PWD={SQL_SERVER_CONFIG['password']}"
     )
-
     queries = {
         "ATM_Contexto": """
             SELECT DISTINCT 
@@ -222,9 +261,6 @@ def fetch_data_from_sql():
               AND PRODUCTO_PROYECTO_NOMBRE IS NOT NULL
         """
     }
-
-
-
     documents = []
     with pyodbc.connect(conn_str) as conn:
         cursor = conn.cursor()
@@ -234,7 +270,6 @@ def fetch_data_from_sql():
             cols = [col[0] for col in cursor.description]
             for row in cursor.fetchall():
                 row_dict = dict(zip(cols, row))
-                # MEJORA SILENCIOSA: Formato de texto semántico en lugar de JSON duro para mejores embeddings
                 semantic_text = ", ".join([f"{k}: {v}" for k, v in row_dict.items() if v is not None])
                 documents.append(Document(page_content=semantic_text, metadata={"source": name}))
     return documents
@@ -245,35 +280,35 @@ def setup_vectorstore(documents, persist_directory="chroma_db"):
     if persist_path.exists() and not documents:
         print(">>> Cargando vectorstore existente")
         return Chroma(persist_directory=persist_directory, embedding_function=embeddings)
-    
     print(">>> Creando nuevo vectorstore")
     return Chroma.from_documents(documents, embeddings, persist_directory=persist_directory)
 
 def create_rag_pipeline(vectorstore):
-    retriever = vectorstore.as_retriever(search_kwargs={"k": 5})
-    
-    # MEJORA SILENCIOSA: LCEL Chain, reemplazando el deprecado RetrievalQA
+    retriever = vectorstore.as_retriever(search_kwargs={"k": 8})
     prompt_template = ChatPromptTemplate.from_template(
-        "Eres un experto en gestión de recursos hídricos en el Perú. Usa el siguiente contexto para responder la pregunta de forma clara y profesional.\n\nContexto:\n{context}\n\nPregunta: {input}\n\nRespuesta:"
+        "Eres un asistente técnico de gestión de recursos hídricos en el Perú.\n"
+        "REGLAS ESTRICTAS DE FIDELIDAD:\n"
+        "1. Responde ÚNICAMENTE utilizando los datos presentes en el Contexto recuperado.\n"
+        "2. Si el Contexto no contiene información sobre la entidad, variable o año consultado, "
+        "responde exactamente: 'No se dispone de información suficiente en los registros consultados para responder esta consulta.'\n"
+        "3. No inventes nombres de alcaldes, unidades orgánicas, entidades ejecutoras, proyectos ni fechas.\n\n"
+        "Contexto:\n{context}\n\n"
+        "Pregunta: {input}\n\n"
+        "Respuesta:"
     )
     combine_docs_chain = create_stuff_documents_chain(llm_rag, prompt_template)
-    retrieval_chain = create_retrieval_chain(retriever, combine_docs_chain)
-    
-    return retrieval_chain
+    return create_retrieval_chain(retriever, combine_docs_chain)
 
-# --- Init pipeline
 rag_pipeline = None
-VECTORSTORE_PATH = "chroma_db"
+VECTORSTORE_PATH = str(Path(__file__).resolve().parent / "chroma_db")
 
 def initialize_rag_pipeline():
     global rag_pipeline
     if not Path(VECTORSTORE_PATH).exists():
-        print(">>> Primera vez: cargando datos SQL y creando vectorstore...")
         docs = fetch_data_from_sql()
         vectorstore = setup_vectorstore(docs, persist_directory=VECTORSTORE_PATH)
     else:
         vectorstore = setup_vectorstore([], persist_directory=VECTORSTORE_PATH)
-
     rag_pipeline = create_rag_pipeline(vectorstore)
 
 if __name__ == "__main__" or os.getenv("RUNNING_TESTS") != "1":
@@ -283,9 +318,12 @@ if __name__ == "__main__" or os.getenv("RUNNING_TESTS") != "1":
 @app.post("/ask")
 async def chat_endpoint(query: Query):
     try:
-        # LCEL usa 'input' en lugar de 'query'
         result = rag_pipeline.invoke({"input": query.prompt})
-        response_text = result.get("answer") if isinstance(result, dict) else str(result)
+        if isinstance(result, dict):
+            raw_ans = result.get("answer") or result.get("result") or ""
+        else:
+            raw_ans = str(result)
+        response_text = strip_think_tags(raw_ans)
         return {"response": response_text}
     except Exception as e:
         return {"error": f"Error procesando consulta RAG: {str(e)}"}
@@ -295,9 +333,17 @@ async def sql_query_endpoint(query: Query):
     try:
         sql, raw_sql = generate_sql_query(query.prompt, return_raw=True)
 
-        if re.search(r'<[^<>]+>', sql):
+        if sql.upper().startswith("ABSTENCION"):
             return {
-                "error": "La consulta generada contiene placeholders con '<...>'. Reformula la pregunta.",
+                "error": "Consulta fuera de alcance: la variable o periodo solicitado no se registra en el Data Warehouse.",
+                "abstention": True,
+                "sql": None,
+                "raw_sql": raw_sql
+            }
+
+        if re.search(r"<[A-Za-z_][A-Za-z0-9_]*>", sql):
+            return {
+                "error": "La consulta generada contiene placeholders sin resolver. Reformula la pregunta.",
                 "sql": sql,
                 "raw_sql": raw_sql
             }
@@ -310,7 +356,7 @@ async def sql_query_endpoint(query: Query):
 
         if not is_safe_sql(sql):
             return {
-                "error": "Consulta bloqueada por seguridad. Solo se permiten SELECT.",
+                "error": "Consulta bloqueada por seguridad. Solo se permiten sentencias de lectura SELECT.",
                 "sql": sql,
                 "raw_sql": raw_sql
             }
