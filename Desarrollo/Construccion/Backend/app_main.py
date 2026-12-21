@@ -373,7 +373,8 @@ async def sql_query_endpoint(query: Query):
         return {
             "sql": sql,
             "raw_sql": raw_sql,
-            "results": results[:10]
+            "results": results[:10],
+            "all_results": results
         }
 
     except Exception as e:
