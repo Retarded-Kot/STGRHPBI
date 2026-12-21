@@ -51,7 +51,11 @@ const ChatBot = () => {
 
       if (mode === 'sql') {
         const sqlMessage = { text: `🔍 SQL:\n${data.sql}`, type: 'bot' };
-        const resultMessage = { type: 'table', rows: data.results };
+        const resultMessage = {
+          type: 'table',
+          rows: data.results,
+          allRows: data.all_results || data.results,
+        };
         setMessages((prev) => [...prev, sqlMessage, resultMessage]);
       } else {
         const botMessage = { text: data.response, type: 'bot' };
@@ -66,6 +70,34 @@ const ChatBot = () => {
     } finally {
       setIsThinking(false);
     }
+  };
+
+  const handleDownloadExcel = (rowsToExport) => {
+    if (!rowsToExport || rowsToExport.length === 0) return;
+
+    const sep = (1.1).toLocaleString().includes(',') ? ';' : ',';
+    const headers = Object.keys(rowsToExport[0]);
+    const formatCell = (val) => {
+      const clean = val === null || val === undefined ? '' : String(val);
+      return `"${clean.replace(/"/g, '""')}"`;
+    };
+
+    const lines = [
+      headers.map(formatCell).join(sep),
+      ...rowsToExport.map((row) => headers.map((h) => formatCell(row[h])).join(sep)),
+    ];
+
+    const blob = new Blob(['\uFEFF' + lines.join('\r\n')], {
+      type: 'text/csv;charset=utf-8;',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `resultados_consulta_${Date.now()}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   const handleKeyPress = (e) => {
@@ -93,6 +125,25 @@ const ChatBot = () => {
               <div key={index} className={`chat-message ${msg.type}`}>
                 {msg.type === 'table' ? (
                   <div className="table-wrapper">
+                    {msg.rows && msg.rows.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadExcel(msg.allRows || msg.rows)}
+                        style={{
+                          width: '100%',
+                          backgroundColor: '#4caf50',
+                          color: '#ffffff',
+                          fontWeight: 'bold',
+                          border: 'none',
+                          borderRadius: '6px',
+                          padding: '8px 10px',
+                          marginBottom: '8px',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        ⬇️ Descargar Resultados (Excel)
+                      </button>
+                    )}
                     <table>
                       <thead>
                         <tr>
